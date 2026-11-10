@@ -10,25 +10,39 @@ pub trait MpsseInterface {
     async fn set_high_data_bits(&self, value: u8, direction: u8) -> Result<()>;
     async fn enable_3phase_clocking(&self) -> Result<()>;
     async fn disable_3phase_clocking(&self) -> Result<()>;
-    async fn set_frequency(&self, frequency: u32) -> Result<()>;
+    /// Sets TCK to the fastest rate the chip makes at or under `frequency`, and answers that rate.
+    async fn set_frequency(&self, frequency: u32) -> Result<u32>;
     async fn set_clock(&self, divisor: u16, clkdiv: Option<bool>) -> Result<()>;
     fn clock_divisor(&self, frequency: u32) -> (u16, Option<bool>);
+    /// TCK, hertz, at `divisor` and `clkdiv`.
+    fn clock_rate(&self, divisor: u16, clkdiv: Option<bool>) -> u32;
 }
 
 #[async_trait::async_trait]
 impl MpsseInterface for crate::Interface {
+    /// TCK is half the base clock over 1 + the divisor: 60 MHz, or 12 MHz divided by 5 and on the
+    /// FT2232C. The 60 MHz base reaches every rate the 12 MHz one does, down to 458 Hz.
     fn clock_divisor(&self, frequency: u32) -> (u16, Option<bool>) {
+        let divisor = |half_base: u32| half_base.div_ceil(frequency.max(1)).saturating_sub(1);
+
         match self.device_type {
-            DeviceType::FT2232C => ((6_000_000 / frequency - 1) as u16, None),
+            DeviceType::FT2232C => (divisor(6_000_000).min(u16::MAX.into()) as u16, None),
             DeviceType::FT2232H | DeviceType::FT4232H | DeviceType::FT232H => {
-                if frequency <= 6_000_000 {
-                    ((6_000_000 / frequency - 1) as u16, Some(true))
-                } else {
-                    ((30_000_000 / frequency - 1) as u16, Some(false))
+                match u16::try_from(divisor(30_000_000)) {
+                    Ok(divisor) => (divisor, Some(false)),
+                    Err(_) => (divisor(6_000_000).min(u16::MAX.into()) as u16, Some(true)),
                 }
             }
-            _ => panic!("Unknown device type: {:?}", self.device_type),
         }
+    }
+
+    fn clock_rate(&self, divisor: u16, clkdiv: Option<bool>) -> u32 {
+        let half_base = match (self.device_type, clkdiv) {
+            (DeviceType::FT2232C, _) | (_, Some(true)) => 6_000_000,
+            _ => 30_000_000,
+        };
+
+        half_base / (1 + u32::from(divisor))
     }
 
     async fn initialize_mpsse(&self) -> Result<()> {
@@ -43,23 +57,31 @@ impl MpsseInterface for crate::Interface {
     }
 
     async fn synchronize_mpsse(&self) -> Result<()> {
-        self.write_all(vec![EnableLoopback::byte(), Synchronize::byte(), DisableLoopback::byte()]).await?;
+        self.write_all(vec![
+            EnableLoopback::byte(),
+            Synchronize::byte(),
+            DisableLoopback::byte(),
+        ])
+        .await?;
 
         let mut buf = [0u8; 2];
         self.read_all(&mut buf).await?;
 
         if !(buf[0] == 0xfa && buf[1] == Synchronize::byte()) {
-            return Err(anyhow::Error::msg(format!("invalid synchronization byte {:x?}", buf)));
+            return Err(anyhow::Error::msg(format!(
+                "invalid synchronization byte {:x?}",
+                buf
+            )));
         }
 
         Ok(())
     }
 
-    async fn set_frequency(&self, frequency: u32) -> Result<()> {
+    async fn set_frequency(&self, frequency: u32) -> Result<u32> {
         let (divisor, clkdiv) = self.clock_divisor(frequency);
         self.set_clock(divisor, clkdiv).await?;
 
-        Ok(())
+        Ok(self.clock_rate(divisor, clkdiv))
     }
 
     async fn set_clock(&self, divisor: u16, clkdiv: Option<bool>) -> Result<()> {
@@ -92,13 +114,15 @@ impl MpsseInterface for crate::Interface {
     }
 
     async fn set_low_data_bits(&self, value: u8, direction: u8) -> Result<()> {
-        self.write_all(vec![SetDataBitsLowByte::byte(), value, direction]).await?;
+        self.write_all(vec![SetDataBitsLowByte::byte(), value, direction])
+            .await?;
 
         Ok(())
     }
 
     async fn set_high_data_bits(&self, value: u8, direction: u8) -> Result<()> {
-        self.write_all(vec![SetDataBitsHighByte::byte(), value, direction]).await?;
+        self.write_all(vec![SetDataBitsHighByte::byte(), value, direction])
+            .await?;
 
         Ok(())
     }

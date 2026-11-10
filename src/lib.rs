@@ -95,8 +95,8 @@ impl Interface {
     pub async fn with_serial_number(sn: &str, port: u8) -> Result<Self> {
         let mut int = list_interfaces()
             .await?
-            .find(|i| i.dev.serial_number().map_or(false, |_sn| _sn == sn))
-            .ok_or_else(|| anyhow::Error::msg("device not found"))?;
+            .find(|i| i.num == port && i.dev.serial_number().map_or(false, |_sn| _sn == sn))
+            .ok_or_else(|| anyhow::Error::msg(format!("device {sn} interface {port} not found")))?;
 
         int.open().await
     }
@@ -105,8 +105,86 @@ impl Interface {
         Ok(())
     }
 
-    pub fn set_baudrate(&self, _baudrate: u32) -> Result<()> {
+    /// FTDI's baud-rate divisor on the 3 MHz base clock (valid for every part, the H types included): round(24e6 /
+    /// baud) in eighths, the integer part in bits 13..0 and FTDI's 3-bit fraction code above it, split over wValue and
+    /// the high byte of wIndex (the low byte names the interface on multi-channel parts).
+    pub async fn set_baudrate(&self, baudrate: u32) -> Result<()> {
+        const FRAC: [u32; 8] = [0, 3, 2, 4, 1, 5, 6, 7];
+        let eighths = ((24_000_000u64 * 2 / baudrate as u64 + 1) / 2) as u32;
+        let encoded: u32 = match eighths {
+            8 => 0,
+            12 => 1,
+            e => (e >> 3) | (FRAC[(e & 7) as usize] << 14),
+        };
+        let pkt = ControlOut {
+            control_type: ControlType::Vendor,
+            recipient: Recipient::Device,
+            request: ControlRequest::SetBaudrate as u8,
+            value: (encoded & 0xffff) as u16,
+            index: (((encoded >> 16) as u16) << 8) | (self.num as u16 + 1),
+            data: &[],
+        };
+        self.interface.control_out(pkt, core::time::Duration::from_millis(100)).await?;
         Ok(())
+    }
+
+    /// Plain UART on this channel: 8 data bits, no parity, one stop bit, no flow control, the given baud rate, a
+    /// 2 ms latency timer, buffers purged.
+    pub async fn uart_mode(&self, baudrate: u32) -> Result<()> {
+        self.reset().await?;
+        self.set_bitmode(0, Bitmode::Reset).await?;
+        self.set_baudrate(baudrate).await?;
+        for (request, value) in [(ControlRequest::SetData, 0x0008u16), (ControlRequest::SetFlowControl, 0u16)] {
+            let pkt = ControlOut {
+                control_type: ControlType::Vendor,
+                recipient: Recipient::Device,
+                request: request as u8,
+                value,
+                index: self.num as u16 + 1,
+                data: &[],
+            };
+            self.interface.control_out(pkt, core::time::Duration::from_millis(100)).await?;
+        }
+        self.set_latency_timer(core::time::Duration::from_millis(2)).await?;
+        self.purge_all().await?;
+        Ok(())
+    }
+
+    /// Whatever has arrived within `timeout`, at most `len` bytes, FTDI's two status bytes per packet stripped;
+    /// the rest of a packet is kept for the next read.
+    pub async fn read_available(&self, len: usize, timeout: core::time::Duration) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len);
+        let mut oldbuf = self.read_buffer.lock().await;
+        if oldbuf.1 < oldbuf.0.len() {
+            let take = (oldbuf.0.len() - oldbuf.1).min(len);
+            out.extend_from_slice(&oldbuf.0[oldbuf.1..oldbuf.1 + take]);
+            oldbuf.1 += take;
+            if out.len() >= len {
+                return Ok(out);
+            }
+        }
+        let mut ep_in = self.ep_in.lock().await;
+        let buffer = ep_in.allocate(self.max_packet_size);
+        ep_in.submit(buffer);
+        let completion = match tokio::time::timeout(timeout, ep_in.next_complete()).await {
+            Ok(c) => c,
+            Err(_) => {
+                ep_in.cancel_all();
+                ep_in.next_complete().await
+            }
+        };
+        for chunk in completion.buffer.chunks(self.max_packet_size) {
+            if chunk.len() > 2 {
+                let data = &chunk[2..];
+                let take = data.len().min(len - out.len());
+                out.extend_from_slice(&data[..take]);
+                if take < data.len() {
+                    oldbuf.0 = data[take..].to_vec();
+                    oldbuf.1 = 0;
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub async fn latency_timer(&self) -> Result<core::time::Duration> {
