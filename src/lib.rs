@@ -78,6 +78,8 @@ pub struct Interface {
     interface: nusb::Interface,
     ep_in: Arc<Mutex<nusb::Endpoint<Bulk, In>>>,
     ep_out: Arc<Mutex<nusb::Endpoint<Bulk, Out>>>,
+    /// Completed IN buffer, resubmitted by the next read.
+    in_spare: Arc<std::sync::Mutex<Option<Buffer>>>,
 }
 
 impl core::fmt::Debug for Interface {
@@ -386,14 +388,22 @@ impl Interface {
         }
 
         if !buf.is_empty() {
-            oldbuf.0 = vec![];
+            oldbuf.0.clear();
             oldbuf.1 = 0;
         }
 
         while !buf.is_empty() {
             let mut ep_in = self.ep_in.lock().await;
 
-            let buffer = ep_in.allocate(self.max_packet_size);
+            let spare = self.in_spare.lock().unwrap().take();
+            let buffer = match spare {
+                Some(mut spare) => {
+                    spare.clear();
+                    spare.set_requested_len(self.max_packet_size);
+                    spare
+                }
+                None => ep_in.allocate(self.max_packet_size),
+            };
 
             ep_in.submit(buffer);
 
@@ -415,19 +425,23 @@ impl Interface {
                     }
                 };
             }
+
+            *self.in_spare.lock().unwrap() = Some(raw_res.buffer);
         }
 
         Ok(())
     }
 
-    pub async fn write_all(&self, buf: Vec<u8>) -> Result<()> {
+    /// Writes `buf` and returns it for reuse.
+    pub async fn write_all(&self, buf: Vec<u8>) -> Result<Vec<u8>> {
         let mut ep_out = self.ep_out.lock().await;
 
         ep_out.submit(buf.into());
 
-        ep_out.next_complete().await.status?;
+        let done = ep_out.next_complete().await;
+        done.status?;
 
-        Ok(())
+        Ok(done.buffer.into_vec())
     }
 
     fn in_endpoint(&self) -> u8 {
@@ -472,6 +486,7 @@ impl InterfaceInfo {
             read_buffer: Arc::default(),
             ep_in,
             ep_out,
+            in_spare: Arc::default(),
         };
 
         Ok(interface)
