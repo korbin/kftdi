@@ -514,30 +514,31 @@ pub async fn list_devices() -> Result<impl Iterator<Item = DeviceInfo>> {
     let devs = nusb::list_devices().await?;
     let devs = devs.filter(|dev| dev.vendor_id() == 0x0403);
 
-    let devs = devs.map(|dev| {
+    // Skip chips with no known interface layout.
+    let devs = devs.filter_map(|dev| {
         let version = dev.device_version();
 
-        match version {
+        Some(match version {
             0x800 => DeviceInfo {
                 dev: dev.clone(),
                 device_type: DeviceType::FT4232H,
                 interfaces: dev
                     .interfaces()
                     .enumerate()
-                    .map(|(i, info)| match i {
-                        0..=1 => InterfaceInfo {
+                    .filter_map(|(i, _)| match i {
+                        0..=1 => Some(InterfaceInfo {
                             num: i as u8,
                             dev: dev.clone(),
                             device_type: DeviceType::FT4232H,
                             kind: InterfaceType::Mpsse,
-                        },
-                        2..=3 => InterfaceInfo {
+                        }),
+                        2..=3 => Some(InterfaceInfo {
                             num: i as u8,
                             dev: dev.clone(),
                             device_type: DeviceType::FT4232H,
                             kind: InterfaceType::Uart,
-                        },
-                        _ => panic!("unknown interface"),
+                        }),
+                        _ => None,
                     })
                     .collect(),
             },
@@ -562,8 +563,8 @@ pub async fn list_devices() -> Result<impl Iterator<Item = DeviceInfo>> {
                 }],
             },
 
-            n => panic!("unknown device version {:x?}", n),
-        }
+            _ => return None,
+        })
     });
 
     Ok(devs)
